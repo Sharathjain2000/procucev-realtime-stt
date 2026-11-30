@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
+from datetime import datetime
 
 import models
 from database import engine, get_db, SessionLocal
@@ -25,8 +26,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+gemini_api_key = os.getenv("GEMINI_API_KEY")
+if not gemini_api_key:
+    raise RuntimeError("GEMINI_API_KEY is not set in environment")
+
 gemini_client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY"),
+    api_key=gemini_api_key,
     http_options={"api_version": "v1alpha"},
 )
 
@@ -83,15 +88,19 @@ async def websocket_transcribe(websocket: WebSocket):
     transcript_chunks: list[str] = []
 
     config = types.LiveConnectConfig(
-        response_modalities=[types.LiveModality.TEXT],
+        response_modalities=["AUDIO"],
+        input_audio_transcription={},
         system_instruction=types.Content(
             parts=[
                 types.Part.from_text(
                     text=(
-                        "You are a strict real-time multilingual speech-to-text transcriber. "
-                        "Listen to the user's audio and output ONLY the exact spoken transcription "
-                        "in Hindi, English, or mixed Hinglish. Do not answer questions, do not add "
-                        "commentary, and do not translate."
+                       "You are a strict speech-to-text transcriber supporting ONLY five languages: "
+                        "English, Hindi, Kannada, Tamil, and Telugu. "
+                        "Transcribe spoken words strictly in their native script "
+                        "(Latin for English, Devanagari for Hindi, Kannada script for Kannada, "
+                        "Tamil script for Tamil, Telugu script for Telugu). "
+                        "NEVER output Urdu, Arabic, Gujarati, Bengali, Punjabi, or any other language script. "
+                        "Do not speak back, translate, or answer questions."
                     )
                 )
             ]
@@ -100,22 +109,22 @@ async def websocket_transcribe(websocket: WebSocket):
 
     try:
         async with gemini_client.aio.live.connect(
-            model="gemini-2.0-flash-exp", config=config
+            model="gemini-2.5-flash-native-audio-preview-12-2025",
+            config=config,
         ) as session:
 
             async def receive_from_browser():
                 try:
                     while True:
                         message = await websocket.receive()
-                        if "bytes" in message and message["bytes"]:
-                            # Forward raw 16kHz PCM audio bytes to Gemini Live
-                            await session.send(
-                                input={
-                                    "data": message["bytes"],
-                                    "mime_type": "audio/pcm;rate=16000",
-                                }
+                        if message.get("bytes"):
+                            await session.send_realtime_input(
+                                audio=types.Blob(
+                                    data=message["bytes"],
+                                    mime_type="audio/pcm;rate=16000",
+                                )
                             )
-                        elif "text" in message and message["text"]:
+                        elif message.get("text"):
                             data = json.loads(message["text"])
                             if data.get("action") == "stop":
                                 break
@@ -125,18 +134,12 @@ async def websocket_transcribe(websocket: WebSocket):
             async def send_to_browser():
                 async for response in session.receive():
                     server_content = response.server_content
-                    if server_content and server_content.model_turn:
-                        for part in server_content.model_turn.parts:
-                            if part.text:
-                                transcript_chunks.append(part.text)
-                                await websocket.send_json(
-                                    {
-                                        "type": "transcript",
-                                        "text": part.text,
-                                    }
-                                )
+                    if server_content and server_content.input_transcription:
+                        chunk = server_content.input_transcription.text
+                        if chunk:
+                            transcript_chunks.append(chunk)
+                            await websocket.send_json({"type": "transcript", "text": chunk})
 
-            # Run browser-to-Gemini and Gemini-to-browser streams concurrently
             browser_task = asyncio.create_task(receive_from_browser())
             gemini_task = asyncio.create_task(send_to_browser())
 
@@ -148,28 +151,37 @@ async def websocket_transcribe(websocket: WebSocket):
                 task.cancel()
 
     except Exception as e:
-        await websocket.send_json({"type": "error", "message": str(e)})
+        print(f"Gemini Live WebSocket error: {e}")
+        try:
+            await websocket.send_json({"type": "error", "message": str(e)})
+        except Exception:
+            pass
 
     finally:
-        # Auto-save non-empty transcript to Neon PostgreSQL when session ends
-        full_text = "".join(transcript_chunks).strip()
-        if full_text:
+        full_transcript = "".join(transcript_chunks).strip()
+        if full_transcript:
             db = SessionLocal()
             try:
                 new_record = models.Transcription(
-                    title=f"Live Session ({full_text[:30]}...)"
-                    if len(full_text) > 30
-                    else f"Live Session: {full_text}",
-                    content=full_text,
+                    title=f"Live Session ({datetime.now().strftime('%b %d, %H:%M')})",
+                    content=full_transcript,
                     language="Hindi / English",
                 )
                 db.add(new_record)
                 db.commit()
                 db.refresh(new_record)
-                await websocket.send_json(
-                    {"type": "saved", "id": new_record.id, "content": full_text}
-                )
-            except Exception:
-                pass
+                await websocket.send_json({"type": "saved", "id": new_record.id})
+            except Exception as db_err:
+                print(f"DB save error: {db_err}")
             finally:
                 db.close()
+        else:
+            try:
+                await websocket.send_json({"type": "empty"})
+            except Exception:
+                pass
+
+        try:
+            await websocket.close()
+        except Exception:
+            pass
